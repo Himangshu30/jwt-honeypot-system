@@ -1,0 +1,310 @@
+version: '3.8'
+
+# Honeypot Threat Intelligence System
+# Docker Compose Configuration
+# Author: [REDACTED]
+
+networks:
+  honeypot-network:
+    driver: bridge
+    ipam:
+      driver: default
+      config:
+        - subnet: 172.16.1.0/24
+  elk-network:
+    driver: bridge
+    ipam:
+      driver: default
+      config:
+        - subnet: 172.16.2.0/24
+  mgmt-network:
+    driver: bridge
+    ipam:
+      driver: default
+      config:
+        - subnet: 172.16.3.0/24
+
+volumes:
+  elasticsearch-data:
+  kibana-data:
+  cowrie-logs:
+  dionaea-logs:
+  threat-intel-data:
+  portainer_data:
+
+services:
+  # =============================================================================
+  # ELK STACK
+  # =============================================================================
+  
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.11.0
+    container_name: elasticsearch
+    environment:
+      - discovery.type=single-node
+      - xpack.security.enabled=false
+      - "ES_JAVA_OPTS=-Xms1g -Xmx1g"
+      - bootstrap.memory_lock=true
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+    volumes:
+      - elasticsearch-data:/usr/share/elasticsearch/data
+      - ./elk-stack/elasticsearch/config/elasticsearch.yml:/usr/share/elasticsearch/config/elasticsearch.yml
+    ports:
+      - "9200:9200"
+      - "9300:9300"
+    networks:
+      - elk-network
+      - mgmt-network
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:9200 || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+
+  logstash:
+    image: docker.elastic.co/logstash/logstash:8.11.0
+    container_name: logstash
+    volumes:
+      - ./elk-stack/logstash/config/logstash.yml:/usr/share/logstash/config/logstash.yml
+      - ./elk-stack/logstash/pipeline:/usr/share/logstash/pipeline
+    ports:
+      - "5044:5044"
+      - "5000:5000/tcp"
+      - "5000:5000/udp"
+    environment:
+      LS_JAVA_OPTS: "-Xmx512m -Xms512m"
+    networks:
+      - elk-network
+      - honeypot-network
+    depends_on:
+      - elasticsearch
+
+  kibana:
+    image: docker.elastic.co/kibana/kibana:8.11.0
+    container_name: kibana
+    ports:
+      - "5601:5601"
+    environment:
+      ELASTICSEARCH_HOSTS: http://elasticsearch:9200
+      XPACK_SECURITY_ENABLED: "false"
+    volumes:
+      - kibana-data:/usr/share/kibana/data
+      - ./elk-stack/kibana/config/kibana.yml:/usr/share/kibana/config/kibana.yml
+    networks:
+      - elk-network
+      - mgmt-network
+    depends_on:
+      - elasticsearch
+
+  filebeat:
+    image: docker.elastic.co/beats/filebeat:8.11.0
+    container_name: filebeat
+    user: root
+    volumes:
+      - ./elk-stack/filebeat/config/filebeat.yml:/usr/share/filebeat/filebeat.yml:ro
+      - /var/lib/docker/containers:/var/lib/docker/containers:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - cowrie-logs:/var/log/cowrie:ro
+      - dionaea-logs:/var/log/dionaea:ro
+    networks:
+      - elk-network
+      - honeypot-network
+    depends_on:
+      - logstash
+    command: ["--strict.perms=false"]
+
+  # =============================================================================
+  # HONEYPOTS
+  # =============================================================================
+
+  cowrie:
+    image: cowrie/cowrie:latest
+    container_name: cowrie
+    ports:
+      - "2222:2222"  # SSH
+      - "2223:2223"  # Telnet
+    volumes:
+      - cowrie-logs:/cowrie/var/log/cowrie
+      - ./honeypots/cowrie/config:/cowrie/etc
+      - ./honeypots/cowrie/downloads:/cowrie/dl
+    networks:
+      - honeypot-network
+    environment:
+      - COWRIE_LOG_PATH=/cowrie/var/log/cowrie
+    restart: unless-stopped
+
+  dionaea:
+    image: dinotools/dionaea:latest
+    container_name: dionaea
+    ports:
+      - "21:21"     # FTP
+      - "8080:80"   # HTTP (changed to avoid conflict with API)
+      - "135:135"   # RPC
+      - "8443:443"  # HTTPS (changed to avoid conflict)
+      - "445:445"   # SMB
+      - "1433:1433" # MSSQL
+      - "3306:3306" # MySQL
+      - "5060:5060" # SIP
+    volumes:
+      - dionaea-logs:/var/log/dionaea
+      - ./honeypots/dionaea/config:/etc/dionaea
+      - ./honeypots/dionaea/binaries:/var/lib/dionaea/binaries
+    networks:
+      - honeypot-network
+    restart: unless-stopped
+
+  kippo:
+    build:
+      context: ./honeypots/kippo
+      dockerfile: Dockerfile
+    container_name: kippo
+    ports:
+      - "2224:2222"  # SSH alternative port
+    volumes:
+      - ./honeypots/kippo/logs:/kippo/log
+      - ./honeypots/kippo/config:/kippo/etc
+    networks:
+      - honeypot-network
+    restart: unless-stopped
+
+  # =============================================================================
+  # THREAT INTELLIGENCE
+  # =============================================================================
+
+  threat-intel-api:
+    build:
+      context: ./threat-intel
+      dockerfile: Dockerfile
+    container_name: threat-intel-api
+    ports:
+      - "8080:8080"  # Main API endpoint
+    environment:
+      # API Keys - Configure these in your .env file
+      - VIRUSTOTAL_API_KEY=${VIRUSTOTAL_API_KEY:-YOUR_VIRUSTOTAL_API_KEY_HERE}
+      - ABUSEIPDB_API_KEY=${ABUSEIPDB_API_KEY:-YOUR_ABUSEIPDB_API_KEY_HERE}
+      - OTX_API_KEY=${OTX_API_KEY:-YOUR_OTX_API_KEY_HERE}
+      
+      # JWT Configuration
+      - JWT_SECRET_KEY=${JWT_SECRET_KEY:-CHANGE_THIS_SECRET_KEY}
+      - JWT_EXPIRES_HOURS=${JWT_EXPIRES_HOURS:-24}
+      
+      # Database Configuration
+      - ELASTICSEARCH_HOST=elasticsearch
+      - ELASTICSEARCH_PORT=9200
+      
+      # Application Configuration
+      - FLASK_ENV=${FLASK_ENV:-production}
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+    volumes:
+      - ./threat-intel:/app
+      - threat-intel-data:/data
+    networks:
+      - elk-network
+      - mgmt-network
+    depends_on:
+      - elasticsearch
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # =============================================================================
+  # SOAR AUTOMATION
+  # =============================================================================
+
+  soar-engine:
+    build:
+      context: ./automation
+      dockerfile: Dockerfile
+    container_name: soar-engine
+    environment:
+      - ELASTICSEARCH_HOST=elasticsearch
+      - ELASTICSEARCH_PORT=9200
+      
+      # Notification Configuration
+      - SLACK_WEBHOOK_URL=${SLACK_WEBHOOK_URL:-}
+      - EMAIL_SMTP_SERVER=${EMAIL_SMTP_SERVER:-smtp.gmail.com}
+      - EMAIL_PORT=${EMAIL_PORT:-587}
+      - EMAIL_USERNAME=${EMAIL_USERNAME:-}
+      - EMAIL_PASSWORD=${EMAIL_PASSWORD:-}
+      - NOTIFICATION_EMAIL=${NOTIFICATION_EMAIL:-}
+      
+      # Thresholds and Rules
+      - BRUTE_FORCE_THRESHOLD=${BRUTE_FORCE_THRESHOLD:-10}
+      - HIGH_RISK_SCORE_THRESHOLD=${HIGH_RISK_SCORE_THRESHOLD:-80}
+      - AUTO_BLOCK_ENABLED=${AUTO_BLOCK_ENABLED:-false}
+    volumes:
+      - ./automation:/app
+      - /var/run/docker.sock:/var/run/docker.sock
+    networks:
+      - elk-network
+      - mgmt-network
+    depends_on:
+      - elasticsearch
+      - threat-intel-api
+    restart: unless-stopped
+
+  # =============================================================================
+  # MONITORING & DASHBOARDS
+  # =============================================================================
+
+  grafana:
+    image: grafana/grafana:latest
+    container_name: grafana
+    ports:
+      - "3000:3000"
+    environment:
+      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_ADMIN_PASSWORD:-CHANGE_THIS_PASSWORD}
+      - GF_SECURITY_ADMIN_USER=${GRAFANA_ADMIN_USER:-admin}
+    volumes:
+      - ./dashboards/grafana:/etc/grafana/provisioning
+      - grafana-storage:/var/lib/grafana
+    networks:
+      - mgmt-network
+      - elk-network
+    depends_on:
+      - elasticsearch
+
+  # =============================================================================
+  # UTILITIES
+  # =============================================================================
+
+  portainer:
+    image: portainer/portainer-ce:latest
+    container_name: portainer
+    ports:
+      - "9000:9000"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - portainer_data:/data
+    networks:
+      - mgmt-network
+    restart: unless-stopped
+
+  # Redis for session management (optional)
+  redis:
+    image: redis:7-alpine
+    container_name: redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis-data:/data
+    networks:
+      - mgmt-network
+    restart: unless-stopped
+    command: redis-server --appendonly yes
+
+volumes:
+  elasticsearch-data:
+  kibana-data:
+  cowrie-logs:
+  dionaea-logs:
+  threat-intel-data:
+  portainer_data:
+  grafana-storage:
+  redis-data:
